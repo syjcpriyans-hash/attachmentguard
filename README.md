@@ -1,30 +1,52 @@
-# AttachmentGuard Core — Vercel deployment
+# AttachmentGuard Core v2 — permanent PDF foundation
 
-This package is a plain Vite website. PDFs are processed in the browser with PDFium WebAssembly.
+This version keeps the same Vercel/PDFium website foundation and replaces the fragile glyph checker.
 
-## What makes this build reliable
+## What v2 fixes
 
-- Uses `@embedpdf/pdfium@2.14.4`
-- Copies `pdfium.wasm` from `node_modules` into `public/assets/pdfium.wasm` during install/build
-- Production browser fetches PDFium from the same HTTPS website: `/assets/pdfium.wasm`
-- Validates the WebAssembly magic header before initialization
-- Initializes PDFium with `init({ wasmBinary })` and `PDFiumExt_Init()`
-- Runs a real PDFium self-test (new PDF + new page) before enabling PDF upload
-- Never leaves an endless spinner; boot stages have timeouts and diagnostics
-- PDF editing is browser-local; no backend document storage
-- Uses true PDF text objects, not white-box overlays
+PDF subset fonts can use PDF-specific encodings and ToUnicode maps that are not fully represented in the raw embedded TTF/OTF `cmap`. The old checker could therefore falsely say that characters already visible in the PDF were "missing".
 
-## Vercel
+v2 verifies replacement characters in this order:
 
-Framework preset: Vite
-Build command: npm run build
-Output directory: dist
-Install command: npm install
+1. **PDF-native repertoire** — characters already used by the exact same embedded font program, read through `FPDFText_GetUnicode()` and accepted only when `FPDFText_HasUnicodeMapError()` reports no error.
+2. **Embedded font cmap** — raw decoded embedded font data parsed by opentype.js.
+3. **Exact Font Resolver** — only for characters still unresolved.
+4. **Transactional save/reopen audit** — every accepted edit is serialized, reopened by PDFium, and checked again with the PDF-native Unicode map, font/style checks and collision checks.
 
-Usually Vercel detects these automatically.
+This fixes the false-positive case where an original string such as `ON L5N 3T5` visibly contains O/N/L/etc but the subset font's raw cmap does not advertise them.
 
-After deployment, verify:
-1. Open the site: Engine Health should show `ENGINE: PASS ✅`
-2. Open `https://YOUR-DOMAIN/assets/pdfium.wasm` in a new tab. It should download/serve a WASM binary, not an HTML page.
-3. Click `Run engine self-test`. It should PASS.
-4. Upload a selectable-text PDF.
+## Exact Font Resolver order
+
+1. Exact compatible font already elsewhere in the same PDF
+2. Local browser Font Vault (IndexedDB)
+3. Installed desktop font via Chrome/Edge Local Font Access
+4. User uploads the exact TTF/OTF
+
+No silent font substitution.
+
+## Font Vault
+
+When the user approves an exact installed/uploaded font, AttachmentGuard can remember it in IndexedDB on that browser. The font is not uploaded to a backend. This avoids asking for the same exact licensed font repeatedly.
+
+## Acceptance rule
+
+PASS requires:
+- saved PDF reopens
+- PDF object text is exact
+- PDF-native Unicode mapping has no errors
+- no zero-Unicode mapped characters
+- PDF-native character sequence matches the replacement
+- font size, weight, italic, colors, stroke, render mode and transform are preserved
+- the same embedded font program is preserved for in-place edits
+- resolved font is embedded for rebuild edits
+- no newly-created layout collision
+
+## Deploy
+
+Replace the existing GitHub repository files with this package. Vercel redeploys automatically.
+
+Vercel settings remain:
+- Framework: Vite
+- Install: `npm install`
+- Build: `npm run build`
+- Output: `dist`

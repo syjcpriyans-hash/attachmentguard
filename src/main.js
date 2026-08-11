@@ -1,5 +1,6 @@
 import { init } from "@embedpdf/pdfium";
 import opentype from "opentype.js";
+import { vaultCount, vaultList, vaultPut } from "./font-vault.js";
 
 const PDFIUM_WASM = "/assets/pdfium.wasm";
 const TEXT = 1, FONT_TRUETYPE = 2, FONT_TYPE1 = 1;
@@ -7,12 +8,12 @@ const $ = (id) => document.getElementById(id);
 const S = {
   m:null, bytes:null, doc:0, ptr:0, page:0, pages:0, zoom:1, scale:1, pw:0, ph:0,
   objs:[], sel:null, name:"edited.pdf", blob:null, history:[], uploadedFont:null,
-  resolvedFont:null, engineReady:false
+  resolvedFont:null, engineReady:false, preflight:null
 };
 
 const subsetRx = /^[A-Z]{6}\+/;
 const stripSubset = (s) => (s || "").replace(subsetRx, "");
-const norm = (s) => (s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+const norm = (s) => stripSubset(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
 const codepoints = (s) => Array.from(s);
 const cpLabel = (ch) => `${ch === " " ? "SPACE" : ch} (U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4,"0")})`;
 
@@ -48,11 +49,20 @@ function rt() {
   };
 }
 
+async function refreshVaultCount() {
+  try {
+    const count = await vaultCount();
+    if ($("capVault")) $("capVault").textContent = `${count} saved exact font${count===1?"":"s"} ✅`;
+  } catch (e) {
+    if ($("capVault")) $("capVault").textContent = `Unavailable: ${e.message}`;
+  }
+}
 function showCapabilities() {
   $("capSecure").textContent = window.isSecureContext ? "YES ✅" : "NO ❌";
   $("capWasm").textContent = typeof WebAssembly === "object" ? "YES ✅" : "NO ❌";
   $("capFonts").textContent = "queryLocalFonts" in window ? "SUPPORTED ✅" : "NOT AVAILABLE";
   $("capBrowser").textContent = navigator.userAgent;
+  refreshVaultCount();
 }
 
 function validWasmHeader(buffer) {
@@ -269,7 +279,7 @@ function readStyle(o) {
 function styleIdentity(s) {
   const base=stripSubset(s.fontName), nm=(base+" "+(s.family||"")).toLowerCase();
   return {
-    base, family:s.family, weight:s.weight, italic:s.italic,
+    base, family:stripSubset(s.family), weight:s.weight, italic:s.italic,
     bold:/bold|black|heavy|semibold|demibold/.test(nm),
     slanted:s.italic!==0 || /italic|oblique/.test(nm)
   };
@@ -345,15 +355,56 @@ function draw() {
     e.onclick=()=>selectObj(o,e); ov.appendChild(e);
   }
 }
+function fontFingerprint(font) {
+  const bytes=fontData(font);
+  if (!bytes) return "no-font-data";
+  let h=2166136261;
+  const step=Math.max(1,Math.floor(bytes.length/8192));
+  for (let i=0;i<bytes.length;i+=step) { h^=bytes[i]; h=Math.imul(h,16777619); }
+  return `${(h>>>0).toString(16)}-${bytes.length}`;
+}
+function pdfNativeRepertoire(targetStyle) {
+  const targetKey=fontFingerprint(targetStyle.font), chars=new Map(), fontKeyCache=new Map();
+  for (let pageIndex=0;pageIndex<S.pages;pageIndex++) {
+    const page=S.m.FPDF_LoadPage(S.doc,pageIndex);
+    if (!page) continue;
+    const tp=S.m.FPDFText_LoadPage(page);
+    try {
+      const count=S.m.FPDFText_CountChars(tp);
+      for (let i=0;i<count;i++) {
+        const obj=S.m.FPDFText_GetTextObject(tp,i);
+        if (!obj || S.m.FPDFPageObj_GetType(obj)!==TEXT) continue;
+        const font=S.m.FPDFTextObj_GetFont(obj);
+        let key=fontKeyCache.get(font);
+        if (!key) { key=fontFingerprint(font); fontKeyCache.set(font,key); }
+        if (key!==targetKey) continue;
+        const cp=S.m.FPDFText_GetUnicode(tp,i);
+        const mapError=typeof S.m.FPDFText_HasUnicodeMapError==="function" ? S.m.FPDFText_HasUnicodeMapError(tp,i) : 0;
+        if (cp && mapError===0) {
+          const ch=String.fromCodePoint(cp);
+          if (!/\s/.test(ch)) chars.set(ch,(chars.get(ch)||0)+1);
+        }
+      }
+    } finally { S.m.FPDFText_ClosePage(tp); S.m.FPDF_ClosePage(page); }
+  }
+  return {key:targetKey, chars};
+}
 function embeddedPreflight(o,text) {
-  const data=fontData(o.style.font), parsed=parseFont(data), missing=glyphMissing(parsed,text);
-  return {data,parsed,missing,subset:subsetRx.test(o.style.fontName)};
+  const data=fontData(o.style.font), parsed=parseFont(data), repertoire=pdfNativeRepertoire(o.style);
+  const required=[...new Set(Array.from(text).filter(ch=>!/\s/.test(ch)))];
+  const coverage=required.map(ch=>{
+    if (repertoire.chars.has(ch)) return {ch,source:"PDF-native mapping"};
+    if (parsed.ok && !glyphMissing(parsed,ch).length) return {ch,source:"embedded font cmap"};
+    return {ch,source:"unresolved"};
+  });
+  const missing=coverage.filter(x=>x.source==="unresolved").map(x=>x.ch);
+  return {data,parsed,repertoire,coverage,missing,subset:subsetRx.test(o.style.fontName)};
 }
 function renderMeta(o,pf) {
   const subset=subsetRx.test(o.style.fontName);
   $("chips").innerHTML = [
     ["Font",o.style.embedded===1?(subset?"Embedded subset":"Embedded"):"Not embedded",o.style.embedded===1?"good":"warn"],
-    ["Glyph coverage",pf.parsed.ok?(pf.missing.length?`Missing ${pf.missing.map(cpLabel).join(", ")}`:"Verified"):"Unverified",pf.missing.length?"bad":pf.parsed.ok?"good":"warn"],
+    ["Glyph coverage",pf.missing.length?`Needs exact font for ${pf.missing.map(cpLabel).join(", ")}`:`${pf.coverage.length}/${pf.coverage.length} proven safe`,pf.missing.length?"bad":"good"],
     ["Exactness","No substitution","good"]
   ].map(([a,b,k])=>`<span class="chip ${k}">${a}: ${b}</span>`).join("");
   const rows=[
@@ -368,20 +419,36 @@ function selectObj(o,e) {
   $("origText").textContent=o.text; $("replacement").value=o.text;
   $("resolverWrap").classList.add("hidden"); $("localFontStatus").textContent=""; $("fontUploadStatus").textContent="";
   $("verdict").classList.add("hidden"); $("checks").innerHTML="";
-  const pf=embeddedPreflight(o,o.text); renderMeta(o,pf);
+  const pf=embeddedPreflight(o,o.text); S.preflight=pf; renderMeta(o,pf);
   $("preflight").textContent=o.style.embedded!==1
     ?"Original font is not embedded. Strict mode requires the exact font before editing."
-    :pf.parsed.ok
-      ?"Embedded font data parsed successfully. Replacement glyphs will be checked before editing."
-      :"Embedded font data could not be safely parsed. Exact-font resolution may be required.";
+    :pf.missing.length
+      ?`PDF-native + embedded-font check needs exact-font resolution for: ${pf.missing.map(cpLabel).join(", ")}.`
+      :`Character coverage verified. ${pf.coverage.filter(x=>x.source==="PDF-native mapping").length} character(s) were proven from the PDF's own Unicode mapping; the remainder were proven from the embedded font cmap.`;
   $("panel").classList.add("open");
 }
+function refreshSelectedPreflight() {
+  if (!S.sel) return;
+  const pf=embeddedPreflight(S.sel,$("replacement").value); S.preflight=pf; renderMeta(S.sel,pf);
+  $("preflight").textContent=pf.missing.length
+    ?`Unresolved only: ${pf.missing.map(cpLabel).join(", ")}. Characters already used by this exact PDF font are treated as safe even when the raw subset cmap is incomplete.`
+    :`All replacement characters are proven safe by PDF-native mappings and/or the embedded font cmap.`;
+  if (S.sel.style.embedded!==1 || !pf.parsed.ok || pf.missing.length) $("resolverWrap").classList.remove("hidden");
+  else $("resolverWrap").classList.add("hidden");
+}
+$("replacement").addEventListener("input",()=>{S.resolvedFont=null;refreshSelectedPreflight();});
 function fontMatchUploaded(parsed,orig) {
   if (!parsed.ok) return false;
   const ps=parsed.font.names?.postScriptName?.en||"", fam=parsed.font.names?.fontFamily?.en||"", sub=parsed.font.names?.fontSubfamily?.en||"";
   const target=styleIdentity(orig), cand=(ps+" "+fam+" "+sub).toLowerCase();
   const bold=/bold|black|heavy|semibold|demibold/.test(cand), slanted=/italic|oblique/.test(cand);
-  return (norm(ps)===norm(target.base)||norm(fam)===norm(target.family)) && bold===target.bold && slanted===target.slanted;
+  const nameMatch=norm(ps)===norm(target.base)||norm(fam)===norm(target.family)||norm(fam)===norm(target.base);
+  return nameMatch && bold===target.bold && slanted===target.slanted;
+}
+function fontVaultId(bytes) {
+  let h=2166136261; const step=Math.max(1,Math.floor(bytes.length/4096));
+  for (let i=0;i<bytes.length;i+=step) { h^=bytes[i]; h=Math.imul(h,16777619); }
+  return `font-${(h>>>0).toString(16)}-${bytes.length}`;
 }
 function validateFontBytes(bytes,origStyle,newText,source) {
   const parsed=parseFont(bytes);
@@ -391,7 +458,23 @@ function validateFontBytes(bytes,origStyle,newText,source) {
   if (missing.length) return {ok:false,reason:`Font is missing ${missing.map(cpLabel).join(", ")}`};
   const rights=fsTypeInfo(parsed);
   if (!rights.allowed) return {ok:false,reason:`Embedding permission blocks this edit: ${rights.text}`};
-  return {ok:true,source,bytes,parsed,rights,label:source};
+  const names={family:parsed.font.names?.fontFamily?.en||"",postscript:parsed.font.names?.postScriptName?.en||"",subfamily:parsed.font.names?.fontSubfamily?.en||""};
+  return {ok:true,source,bytes,parsed,rights,label:source,id:fontVaultId(bytes),names};
+}
+async function rememberResolvedFont(v) {
+  if (!v?.ok || !$("rememberFont")?.checked) return;
+  await vaultPut({id:v.id,names:v.names,source:v.source,savedAt:Date.now(),bytes:v.bytes.buffer.slice(v.bytes.byteOffset,v.bytes.byteOffset+v.bytes.byteLength)});
+  await refreshVaultCount();
+}
+async function findExactFontInVault(origStyle,newText) {
+  try {
+    const entries=await vaultList();
+    for (const e of entries) {
+      const v=validateFontBytes(new Uint8Array(e.bytes),origStyle,newText,"Font Vault");
+      if (v.ok) return v;
+    }
+  } catch (e) { log(`Font Vault lookup failed: ${e.message}`); }
+  return null;
 }
 async function resolveLocalFont() {
   if (!S.sel) return;
@@ -408,12 +491,13 @@ async function resolveLocalFont() {
     for (const fd of fonts) {
       const nm=(fd.postscriptName+" "+fd.family+" "+fd.style).toLowerCase();
       const bold=/bold|black|heavy|semibold|demibold/.test(nm), slanted=/italic|oblique/.test(nm);
-      if (!((norm(fd.postscriptName)===norm(target)||norm(fd.family)===norm(S.sel.style.family)) && bold===targetStyle.bold && slanted===targetStyle.slanted)) continue;
+      if (!((norm(fd.postscriptName)===norm(target)||norm(fd.family)===norm(stripSubset(S.sel.style.family))||norm(fd.family)===norm(target)) && bold===targetStyle.bold && slanted===targetStyle.slanted)) continue;
       const bytes=new Uint8Array(await (await fd.blob()).arrayBuffer());
       const v=validateFontBytes(bytes,S.sel.style,newText,"installed");
       if (v.ok) {
         S.resolvedFont=v;
         $("localFontStatus").textContent=`Exact installed font resolved ✅ ${fd.fullName||fd.postscriptName}. ${v.rights.text}`;
+        await rememberResolvedFont(v);
         return;
       }
     }
@@ -429,7 +513,7 @@ $("fontFile").onchange=async e=>{
   const f=e.target.files?.[0]; if (!f) return;
   const bytes=new Uint8Array(await f.arrayBuffer());
   const v=validateFontBytes(bytes,S.sel.style,$("replacement").value,"uploaded");
-  if (v.ok) { S.uploadedFont=v; S.resolvedFont=v; $("fontUploadStatus").textContent=`Exact font accepted ✅ ${f.name}. ${v.rights.text}`; }
+  if (v.ok) { S.uploadedFont=v; S.resolvedFont=v; $("fontUploadStatus").textContent=`Exact font accepted ✅ ${f.name}. ${v.rights.text}`; await rememberResolvedFont(v); }
   else { S.uploadedFont=null; $("fontUploadStatus").textContent=`Font rejected ❌ ${v.reason}`; }
 };
 
@@ -446,6 +530,19 @@ function findExactFontInPdf(origStyle,newText) {
   }
   return null;
 }
+async function autoResolveFont(origStyle,newText) {
+  let found=findExactFontInPdf(origStyle,newText);
+  if (found) return found;
+  found=await findExactFontInVault(origStyle,newText);
+  return found;
+}
+$("resolveAutoBtn")?.addEventListener("click",async()=>{
+  if (!S.sel) return;
+  $("localFontStatus").textContent="Searching same PDF and local Font Vault…";
+  const found=await autoResolveFont(S.sel.style,$("replacement").value);
+  if (found) { S.resolvedFont=found; $("localFontStatus").textContent=`Exact font resolved automatically ✅ Source: ${found.source}`; }
+  else $("localFontStatus").textContent="No exact font found automatically. Search installed fonts or upload the exact font.";
+});
 function fontType(bytes) {
   if (bytes.length<4) return FONT_TRUETYPE;
   const s=String.fromCharCode(...bytes.slice(0,4));
@@ -509,11 +606,28 @@ function findByTextGeom(doc,pageIndex,text,near) {
   arr.sort((a,b)=>overlapArea(near,b.bounds)-overlapArea(near,a.bounds));
   return arr[0]||null;
 }
+function unicodeAudit(doc,pageIndex,objIndex) {
+  const page=S.m.FPDF_LoadPage(doc,pageIndex);
+  if (!page) return {text:"",mapErrors:1,zeroUnicode:1,count:0};
+  const target=S.m.FPDFPage_GetObject(page,objIndex),tp=S.m.FPDFText_LoadPage(page);
+  let text="",mapErrors=0,zeroUnicode=0,count=0;
+  try {
+    const n=S.m.FPDFText_CountChars(tp);
+    for (let i=0;i<n;i++) {
+      if (S.m.FPDFText_GetTextObject(tp,i)!==target) continue;
+      const cp=S.m.FPDFText_GetUnicode(tp,i);
+      const err=typeof S.m.FPDFText_HasUnicodeMapError==="function" ? S.m.FPDFText_HasUnicodeMapError(tp,i) : 0;
+      count++; if (err!==0) mapErrors++; if (!cp) zeroUnicode++; else text+=String.fromCodePoint(cp);
+    }
+    return {text,mapErrors,zeroUnicode,count};
+  } finally { S.m.FPDFText_ClosePage(tp); S.m.FPDF_ClosePage(page); }
+}
 function compareStyles(a,b,resolved) {
   const checks=[], push=(name,v)=>checks.push([name,!!v]);
   push("Text saved exactly",true);
   push("Font identity preserved",sameIdentity(a,b));
   push("Font size preserved",Math.abs(a.size-b.size)<.03);
+  push("Font weight preserved",a.weight<0||b.weight<0||a.weight===b.weight);
   push("Italic metadata preserved",a.italic===b.italic);
   push("Fill color preserved",JSON.stringify(a.fill)===JSON.stringify(b.fill));
   push("Stroke color preserved",JSON.stringify(a.stroke)===JSON.stringify(b.stroke));
@@ -534,7 +648,7 @@ async function editTransaction(newText) {
   let mode="in-place exact", resolver=null;
 
   if (selected.style.embedded!==1 || !sourcePf.parsed.ok || sourcePf.missing.length) {
-    resolver=findExactFontInPdf(selected.style,newText) || S.resolvedFont;
+    resolver=findExactFontInPdf(selected.style,newText) || await findExactFontInVault(selected.style,newText) || S.resolvedFont;
     if (!resolver?.ok) {
       $("resolverWrap").classList.remove("hidden");
       const reason=sourcePf.missing.length
@@ -577,10 +691,13 @@ async function editTransaction(newText) {
     try {
       const found=findByTextGeom(vr.doc,S.page,newText,origBounds);
       if (!found) throw Error("Saved PDF reopened, but edited text could not be located");
-      const savedPf=embeddedPreflight(found,newText);
-      const glyphsOk=savedPf.parsed.ok && glyphMissing(savedPf.parsed,newText).length===0;
+      const audit=unicodeAudit(vr.doc,S.page,found.index);
       const checks=compareStyles(origStyle,found.style,mode!=="in-place exact");
-      checks.push(["Saved embedded font contains every replacement glyph",glyphsOk]);
+      checks.push(["PDF object text saved exactly",found.text===newText]);
+      checks.push(["PDF Unicode map has no errors",audit.mapErrors===0]);
+      checks.push(["PDF Unicode map has no zero characters",audit.zeroUnicode===0]);
+      checks.push(["PDF-native character sequence matches",audit.text.replace(/\s/g,"")===newText.replace(/\s/g,"")]);
+      if (mode==="in-place exact") checks.push(["Exact embedded font program preserved",fontFingerprint(origStyle.font)===fontFingerprint(found.style.font)]);
       const all=checks.every(x=>x[1]);
       if (!all) {
         const err=Object.assign(new Error(`Round-trip verification failed: ${checks.filter(x=>!x[1]).map(x=>x[0]).join(", ")}`),{checks});
@@ -604,7 +721,7 @@ async function apply() {
     S.blob=URL.createObjectURL(new Blob([result.out],{type:"application/pdf"}));
     $("downloadBtn").classList.remove("hidden"); $("undoBtn").disabled=false;
     $("verdict").className="report ok";
-    $("verdict").textContent=`PASS ✅\nMode: ${result.mode}\nSaved PDF reopened and strict verification passed.`;
+    $("verdict").textContent=`PASS ✅\nMode: ${result.mode}\nSaved PDF reopened; PDF-native Unicode, exact font/style, and layout verification passed.`;
     showChecks(result.checks); log(`PASS | ${S.sel.text} -> ${text} | ${result.mode}`);
     await render(); $("panel").classList.remove("open");
   } catch (e) {

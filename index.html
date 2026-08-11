@@ -88,7 +88,7 @@
 <header>
   <div>
     <div class="brand">AttachmentGuard <span class="tag">CORE</span></div>
-    <div class="sub">True PDF text-object editing • font-safe • browser-local processing</div>
+    <div class="sub">True PDF text-object editing • PDF-native glyph verification • exact-font resolver • local Font Vault</div>
   </div>
   <div id="healthBadge" class="health loading">ENGINE: STARTING</div>
 </header>
@@ -111,6 +111,7 @@
       <div class="cap"><span>Secure context</span><b id="capSecure">Checking…</b></div>
       <div class="cap"><span>WebAssembly</span><b id="capWasm">Checking…</b></div>
       <div class="cap"><span>Local Font Access</span><b id="capFonts">Checking…</b></div>
+      <div class="cap"><span>Font Vault</span><b id="capVault">Checking…</b></div>
     </div>
     <div class="cap" style="margin-top:8px"><span>Browser</span><b id="capBrowser">Checking…</b></div>
   </section>
@@ -149,10 +150,12 @@
 
   <div id="resolverWrap" class="hidden">
     <div class="label">Exact font resolver</div>
-    <button id="resolveLocalBtn" class="btn" style="width:100%">Resolve exact installed font</button>
+    <button id="resolveAutoBtn" class="btn" style="width:100%">Resolve automatically (PDF + Font Vault)</button>
+    <button id="resolveLocalBtn" class="btn" style="width:100%;margin-top:8px">Search exact installed font</button>
     <div id="localFontStatus" class="small" style="margin-top:7px"></div>
     <label class="filebtn" style="width:100%;margin-top:8px">Upload exact .TTF / .OTF<input id="fontFile" type="file" accept=".ttf,.otf,font/ttf,font/otf,application/font-sfnt" /></label>
     <div id="fontUploadStatus" class="small" style="margin-top:7px"></div>
+    <label class="small" style="display:flex;gap:7px;align-items:center;margin-top:8px"><input id="rememberFont" type="checkbox" checked style="display:inline"> Remember approved exact font in this browser's Font Vault</label>
   </div>
 
   <button id="apply" class="btn primary" style="width:100%;margin-top:12px">Analyze & apply safely</button>
