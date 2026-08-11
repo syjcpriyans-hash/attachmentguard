@@ -1,14 +1,16 @@
 import { init } from "@embedpdf/pdfium";
 import opentype from "opentype.js";
 import { vaultCount, vaultList, vaultPut } from "./font-vault.js";
+import { attachmentBridge } from "./provider-bridge.js";
 
 const PDFIUM_WASM = "/assets/pdfium.wasm";
 const TEXT = 1, FONT_TRUETYPE = 2, FONT_TYPE1 = 1;
 const $ = (id) => document.getElementById(id);
 const S = {
   m:null, bytes:null, doc:0, ptr:0, page:0, pages:0, zoom:1, scale:1, pw:0, ph:0,
-  objs:[], sel:null, name:"edited.pdf", blob:null, history:[], uploadedFont:null,
-  resolvedFont:null, engineReady:false, preflight:null
+  objs:[], sel:null, name:"edited.pdf", blob:null, history:[], redo:[], changes:[],
+  originalBytes:null, originalName:"", uploadedFont:null, resolvedFont:null,
+  engineReady:false, preflight:null, searchMatches:[], searchCursor:-1
 };
 
 const subsetRx = /^[A-Z]{6}\+/;
@@ -352,6 +354,10 @@ function draw() {
     e.className="hit"; e.setAttribute("aria-label",`Edit ${o.text}`);
     e.style.left=`${b.left*S.scale}px`; e.style.top=`${(S.ph-b.top)*S.scale}px`;
     e.style.width=`${Math.max(7,(b.right-b.left)*S.scale)}px`; e.style.height=`${Math.max(8,(b.top-b.bottom)*S.scale)}px`;
+    e.dataset.objIndex=String(o.index);
+    if (S.searchMatches.some(m=>m.page===S.page && m.index===o.index)) e.classList.add("searchMatch");
+    const current=S.searchMatches[S.searchCursor];
+    if (current && current.page===S.page && current.index===o.index) e.classList.add("searchCurrent");
     e.onclick=()=>selectObj(o,e); ov.appendChild(e);
   }
 }
@@ -641,6 +647,138 @@ function showChecks(checks) {
   $("checks").innerHTML=checks.map(([n,v])=>`<div class="check ${v?"pass":"fail"}">${v?"✅":"❌"} ${n}</div>`).join("");
 }
 
+
+function cloneChanges() {
+  return S.changes.map(x => ({...x}));
+}
+function snapshot() {
+  return { bytes:S.bytes.slice(), changes:cloneChanges() };
+}
+function updateUndoRedo() {
+  $("undoBtn").disabled=!S.history.length;
+  $("redoBtn").disabled=!S.redo.length;
+  $("resetBtn").disabled=!S.originalBytes;
+}
+function updateSessionUI() {
+  const count=S.changes.length;
+  $("changesCount").textContent=`${count} verified edit${count===1?"":"s"}`;
+  $("correctedName").value=S.name||"";
+  $("attachmentStatus").className=`readyBox ${count?"":"neutral"}`;
+  $("attachmentStatus").textContent=count
+    ? `ATTACHMENT READY ✅\n${count} verified edit${count===1?"":"s"}. Download/export uses the last fully verified PDF only.`
+    : `Original attachment loaded. No edits have been accepted yet.`;
+  $("changesList").innerHTML=S.changes.length
+    ? [...S.changes].reverse().map((c,ri)=>{
+        const i=S.changes.length-ri;
+        return `<div class="changeItem"><b>${i}. Page ${c.page+1} • ${escapeHtml(c.mode)}</b><span>${escapeHtml(c.oldText)} → ${escapeHtml(c.newText)}</span></div>`;
+      }).join("")
+    : `<div class="small">No verified edits yet.</div>`;
+  updateUndoRedo();
+}
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g,ch=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+}
+function recordChange({page,oldText,newText,mode}) {
+  S.changes.push({ page,oldText,newText,mode,at:Date.now() });
+  updateSessionUI();
+}
+function clearSearch({keepInputs=true}={}) {
+  S.searchMatches=[];S.searchCursor=-1;
+  $("searchCount").textContent="0 matches";
+  $("searchResults").innerHTML="";
+  $("searchPrev").disabled=true;$("searchNext").disabled=true;$("replaceAllBtn").disabled=true;
+  if(!keepInputs){$("searchInput").value="";$("replaceAllInput").value=""}
+}
+function runSearch({quiet=false}={}) {
+  if(!S.doc)return [];
+  const q=$("searchInput").value.trim();
+  clearSearch();
+  if(!q){$("searchStatus").textContent="Enter text to search.";return []}
+  const needle=q.toLocaleLowerCase();
+  const matches=[];
+  for(let page=0;page<S.pages;page++){
+    for(const o of listObjects(S.doc,page)){
+      if(o.text.toLocaleLowerCase().includes(needle)){
+        matches.push({page,index:o.index,text:o.text,bounds:{...o.bounds},exact:o.text===q});
+      }
+    }
+  }
+  S.searchMatches=matches;S.searchCursor=matches.length?0:-1;
+  $("searchCount").textContent=`${matches.length} match${matches.length===1?"":"es"}`;
+  $("searchPrev").disabled=matches.length<2;$("searchNext").disabled=matches.length<2;
+  const exactCount=matches.filter(m=>m.exact).length;
+  $("replaceAllBtn").disabled=!exactCount||!$("replaceAllInput").value.length;
+  $("searchStatus").textContent=matches.length
+    ? `${matches.length} object match${matches.length===1?"":"es"} across ${new Set(matches.map(m=>m.page)).size} page(s). ${exactCount} exact object match${exactCount===1?"":"es"} eligible for Replace All.`
+    : `No PDF text objects contain "${q}".`;
+  $("searchResults").innerHTML=matches.slice(0,80).map((m,i)=>
+    `<button class="resultItem" data-search-index="${i}"><b>Page ${m.page+1}${m.exact?" • exact":""}</b><span>${escapeHtml(m.text)}</span></button>`
+  ).join("") + (matches.length>80?`<div class="small">Showing first 80 of ${matches.length} matches.</div>`:"");
+  document.querySelectorAll("[data-search-index]").forEach(btn=>{
+    btn.onclick=()=>goToSearchMatch(Number(btn.dataset.searchIndex));
+  });
+  if(!quiet&&matches.length)goToSearchMatch(0);
+  return matches;
+}
+async function goToSearchMatch(index) {
+  if(!S.searchMatches.length)return;
+  S.searchCursor=(index+S.searchMatches.length)%S.searchMatches.length;
+  const m=S.searchMatches[S.searchCursor];
+  S.page=m.page;
+  await render();
+  const current=listObjects(S.doc,S.page)
+    .filter(o=>o.text===m.text)
+    .sort((a,b)=>overlapArea(m.bounds,b.bounds)-overlapArea(m.bounds,a.bounds))[0];
+  if(!current)return;
+  const hit=[...document.querySelectorAll(".hit")].find(e=>Number(e.dataset.objIndex)===current.index);
+  if(hit)selectObj(current,hit);
+}
+async function replaceAllExact() {
+  const query=$("searchInput").value;
+  const replacement=$("replaceAllInput").value;
+  if(!query||!replacement||!S.doc)return;
+  runSearch({quiet:true});
+  const planned=S.searchMatches.filter(m=>m.text===query).map(m=>({...m,bounds:{...m.bounds}}));
+  if(!planned.length){$("searchStatus").textContent="No exact object matches to replace.";return}
+
+  const start=snapshot(), startPage=S.page, accepted=[];
+  $("replaceAllBtn").disabled=true;
+  $("searchStatus").textContent=`Running atomic verified batch: 0 / ${planned.length}…`;
+  try{
+    for(let i=0;i<planned.length;i++){
+      const m=planned[i];
+      S.page=m.page;
+      const candidates=listObjects(S.doc,m.page).filter(o=>o.text===query)
+        .sort((a,b)=>overlapArea(m.bounds,b.bounds)-overlapArea(m.bounds,a.bounds));
+      const current=candidates[0];
+      if(!current)throw new Error(`Exact match ${i+1} could not be relocated after prior edits.`);
+      S.sel=current;
+      const result=await editTransaction(replacement);
+      openBytes(result.out);
+      accepted.push({page:m.page,oldText:query,newText:replacement,mode:`batch • ${result.mode}`});
+      $("searchStatus").textContent=`Running atomic verified batch: ${i+1} / ${planned.length}…`;
+    }
+    S.history.push(start);if(S.history.length>30)S.history.shift();
+    S.redo=[];
+    accepted.forEach(c=>S.changes.push({...c,at:Date.now()}));
+    S.page=startPage;
+    if(S.blob)URL.revokeObjectURL(S.blob);
+    S.blob=URL.createObjectURL(new Blob([S.bytes],{type:"application/pdf"}));
+    $("downloadBtn").classList.remove("hidden");
+    await render();updateSessionUI();
+    runSearch({quiet:true});
+    $("searchStatus").textContent=`BATCH PASS ✅ ${accepted.length} exact match${accepted.length===1?"":"es"} replaced. The batch committed only after every individual edit passed verification.`;
+    log(`BATCH PASS | ${query} -> ${replacement} | ${accepted.length} edits`);
+  }catch(e){
+    openBytes(start.bytes);S.changes=start.changes;S.page=startPage;await render();updateSessionUI();
+    runSearch({quiet:true});
+    $("searchStatus").textContent=`BATCH ROLLED BACK ❌ ${e.message}`;
+    log(`BATCH ROLLBACK | ${e.stack||e.message}`);
+  }finally{
+    $("replaceAllBtn").disabled=!S.searchMatches.some(m=>m.text===query)||!replacement;
+  }
+}
+
 async function editTransaction(newText) {
   const selected=S.sel;
   if (!selected) throw Error("No text selected");
@@ -714,16 +852,19 @@ async function apply() {
   if (!text.length) return;
   $("apply").disabled=true; $("verdict").className="report warn"; $("verdict").textContent="Running strict preflight and transactional verification…"; $("checks").innerHTML="";
   try {
+    const oldText=S.sel.text, editPage=S.page, before=snapshot();
     const result=await editTransaction(text);
-    S.history.push(S.bytes.slice()); if (S.history.length>20) S.history.shift();
+    S.history.push(before); if (S.history.length>30) S.history.shift();
+    S.redo=[];
     openBytes(result.out);
+    recordChange({page:editPage,oldText,newText:text,mode:result.mode});
     if (S.blob) URL.revokeObjectURL(S.blob);
     S.blob=URL.createObjectURL(new Blob([result.out],{type:"application/pdf"}));
     $("downloadBtn").classList.remove("hidden"); $("undoBtn").disabled=false;
     $("verdict").className="report ok";
     $("verdict").textContent=`PASS ✅\nMode: ${result.mode}\nSaved PDF reopened; PDF-native Unicode, exact font/style, and layout verification passed.`;
     showChecks(result.checks); log(`PASS | ${S.sel.text} -> ${text} | ${result.mode}`);
-    await render(); $("panel").classList.remove("open");
+    await render(); updateSessionUI(); if($("searchInput").value.trim())runSearch({quiet:true}); $("panel").classList.remove("open");
   } catch (e) {
     $("verdict").className="report err"; $("verdict").textContent=`BLOCKED / FAIL ❌\n${e.message}`;
     if (e.checks) showChecks(e.checks);
@@ -737,9 +878,11 @@ $("pdfFile").onchange=async e=>{
   const f=e.target.files?.[0]; if (!f) return;
   try {
     const b=new Uint8Array(await f.arrayBuffer());
-    S.history=[];S.name=f.name.replace(/\.pdf$/i,"")+"-AttachmentGuard.pdf";
-    openBytes(b);S.page=0;S.zoom=1;
-    $("docCard").classList.remove("hidden");$("undoBtn").disabled=true;
+    S.history=[];S.redo=[];S.changes=[];S.originalBytes=b.slice();S.originalName=f.name;
+    S.name=f.name.replace(/\.pdf$/i,"")+"-AttachmentGuard.pdf";
+    openBytes(b);S.page=0;S.zoom=1;clearSearch({keepInputs:false});
+    $("docCard").classList.remove("hidden");$("workTools").classList.remove("hidden");
+    updateSessionUI();
     setBox("engine",`ENGINE PASS ✅\n${f.name} loaded — ${S.pages} page(s).`,"ok");
     await render();
     log(`Loaded PDF: ${f.name} (${b.length.toLocaleString()} bytes)`);
@@ -749,17 +892,48 @@ $("pdfFile").onchange=async e=>{
   }
 };
 $("undoBtn").onclick=async()=>{
-  if (!S.history.length) return;
-  const prev=S.history.pop(); openBytes(prev);
-  if (S.blob) URL.revokeObjectURL(S.blob);
-  S.blob=URL.createObjectURL(new Blob([prev],{type:"application/pdf"}));
-  $("downloadBtn").classList.remove("hidden"); $("undoBtn").disabled=!S.history.length;
-  await render();log("Undo accepted edit");
+  if(!S.history.length)return;
+  S.redo.push(snapshot());
+  const prev=S.history.pop();
+  openBytes(prev.bytes);S.changes=prev.changes;
+  if(S.blob)URL.revokeObjectURL(S.blob);
+  S.blob=URL.createObjectURL(new Blob([S.bytes],{type:"application/pdf"}));
+  $("downloadBtn").classList.toggle("hidden",!S.changes.length);
+  await render();updateSessionUI();if($("searchInput").value.trim())runSearch({quiet:true});log("Undo");
 };
-$("downloadBtn").onclick=()=>{
-  if (!S.blob) return;
-  const a=document.createElement("a");a.href=S.blob;a.download=S.name;a.click();
+$("redoBtn").onclick=async()=>{
+  if(!S.redo.length)return;
+  S.history.push(snapshot());
+  const next=S.redo.pop();
+  openBytes(next.bytes);S.changes=next.changes;
+  if(S.blob)URL.revokeObjectURL(S.blob);
+  S.blob=URL.createObjectURL(new Blob([S.bytes],{type:"application/pdf"}));
+  $("downloadBtn").classList.toggle("hidden",!S.changes.length);
+  await render();updateSessionUI();if($("searchInput").value.trim())runSearch({quiet:true});log("Redo");
 };
+$("resetBtn").onclick=async()=>{
+  if(!S.originalBytes)return;
+  if(!confirm("Reset this attachment to the original PDF and discard all verified edits in this session?"))return;
+  openBytes(S.originalBytes.slice());S.history=[];S.redo=[];S.changes=[];S.page=0;
+  if(S.blob){URL.revokeObjectURL(S.blob);S.blob=null}
+  $("downloadBtn").classList.add("hidden");clearSearch({keepInputs:false});
+  await render();updateSessionUI();log("Reset to original attachment");
+};
+$("downloadBtn").onclick=async()=>{
+  if(!S.bytes)return;
+  await attachmentBridge.deliver({bytes:S.bytes,fileName:S.name});
+  log(`Attachment handoff: browser download • ${S.name}`);
+};
+$("copyNameBtn").onclick=async()=>{
+  try{await navigator.clipboard.writeText(S.name);$("copyNameBtn").textContent="Copied";setTimeout(()=>$("copyNameBtn").textContent="Copy",1200)}
+  catch{$("correctedName").select()}
+};
+$("searchBtn").onclick=()=>runSearch();
+$("searchInput").addEventListener("keydown",e=>{if(e.key==="Enter")runSearch()});
+$("searchPrev").onclick=()=>goToSearchMatch(S.searchCursor-1);
+$("searchNext").onclick=()=>goToSearchMatch(S.searchCursor+1);
+$("replaceAllInput").addEventListener("input",()=>{$("replaceAllBtn").disabled=!S.searchMatches.some(m=>m.text===$("searchInput").value)||!$("replaceAllInput").value.length});
+$("replaceAllBtn").onclick=replaceAllExact;
 $("closePanel").onclick=()=>$("panel").classList.remove("open");
 $("prev").onclick=async()=>{if(S.page>0){S.page--;await render();}};
 $("next").onclick=async()=>{if(S.page<S.pages-1){S.page++;await render();}};

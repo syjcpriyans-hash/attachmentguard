@@ -1,52 +1,46 @@
-# AttachmentGuard Core v2 — permanent PDF foundation
+# AttachmentGuard Core v3
 
-This version keeps the same Vercel/PDFium website foundation and replaces the fragile glyph checker.
+This release keeps the proven PDFium/font engine and adds the product/editor layer.
 
-## What v2 fixes
+## Added without replacing the core
 
-PDF subset fonts can use PDF-specific encodings and ToUnicode maps that are not fully represented in the raw embedded TTF/OTF `cmap`. The old checker could therefore falsely say that characters already visible in the PDF were "missing".
+- Find across every PDF page
+- Match navigation
+- Atomic verified "Replace all exact matches"
+- Undo + Redo
+- Reset to original attachment
+- Verified change history
+- Corrected attachment filename
+- Attachment-ready status
+- Browser attachment handoff through a stable provider bridge
+- `src/provider-bridge.js` is the boundary future Zoho/Gmail connectors will implement
 
-v2 verifies replacement characters in this order:
+## Important batch rule
 
-1. **PDF-native repertoire** — characters already used by the exact same embedded font program, read through `FPDFText_GetUnicode()` and accepted only when `FPDFText_HasUnicodeMapError()` reports no error.
-2. **Embedded font cmap** — raw decoded embedded font data parsed by opentype.js.
-3. **Exact Font Resolver** — only for characters still unresolved.
-4. **Transactional save/reopen audit** — every accepted edit is serialized, reopened by PDFium, and checked again with the PDF-native Unicode map, font/style checks and collision checks.
+Replace All is atomic. AttachmentGuard:
+1. snapshots the last-good PDF,
+2. edits each exact text-object match through the existing strict PDF verification path,
+3. commits only if every replacement succeeds,
+4. rolls the entire batch back if any replacement fails.
 
-This fixes the false-positive case where an original string such as `ON L5N 3T5` visibly contains O/N/L/etc but the subset font's raw cmap does not advertise them.
+## Deployment
 
-## Exact Font Resolver order
+Replace the files in the existing GitHub repository with this ZIP's contents.
+Do not create a new Vercel project. The existing GitHub-connected Vercel project should redeploy automatically.
 
-1. Exact compatible font already elsewhere in the same PDF
-2. Local browser Font Vault (IndexedDB)
-3. Installed desktop font via Chrome/Edge Local Font Access
-4. User uploads the exact TTF/OTF
+Expected settings remain:
+- Vite
+- `npm run build`
+- output `dist`
+- `npm install`
 
-No silent font substitution.
+## Next connector step
 
-## Font Vault
+Do not change the PDF engine to add email providers.
 
-When the user approves an exact installed/uploaded font, AttachmentGuard can remember it in IndexedDB on that browser. The font is not uploaded to a backend. This avoids asking for the same exact licensed font repeatedly.
+The provider integration should implement the same handoff boundary used by `src/provider-bridge.js`:
+- receive verified PDF bytes + filename
+- replace/update the attachment in the provider draft
+- return success/failure
 
-## Acceptance rule
-
-PASS requires:
-- saved PDF reopens
-- PDF object text is exact
-- PDF-native Unicode mapping has no errors
-- no zero-Unicode mapped characters
-- PDF-native character sequence matches the replacement
-- font size, weight, italic, colors, stroke, render mode and transform are preserved
-- the same embedded font program is preserved for in-place edits
-- resolved font is embedded for rebuild edits
-- no newly-created layout collision
-
-## Deploy
-
-Replace the existing GitHub repository files with this package. Vercel redeploys automatically.
-
-Vercel settings remain:
-- Framework: Vite
-- Install: `npm install`
-- Build: `npm run build`
-- Output: `dist`
+That is how Zoho and Gmail can be added without rebuilding PDFium.
